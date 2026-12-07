@@ -10,6 +10,7 @@ failures block the repo instead of retrying forever.
 """
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
@@ -33,6 +34,9 @@ REGISTER_TIMEOUT = int(os.environ.get("REGISTER_TIMEOUT", "120"))  # warn if not
 MAX_FAILURES = int(os.environ.get("MAX_FAILURES", "3"))  # startup failures before blocking
 PULL_INTERVAL = int(os.environ.get("IMAGE_PULL_INTERVAL", "3600"))  # 0 = never pull, use local images
 COORD_ID = os.environ.get("COORDINATOR_ID", "default")  # set a unique id per coordinator sharing one docker host
+# a /28 per dind network: Docker's own pools hand out a /16 or /20 per network and run out after ~30
+DIND_SUBNET_POOL = ipaddress.ip_network(os.environ.get("DIND_SUBNET_POOL", "172.16.0.0/16"))
+DIND_SUBNET_PREFIX = 28
 LABEL = "selfhosted-runner.managed"
 COORD_LABEL = "selfhosted-runner.coordinator"
 HASH_LABEL = "selfhosted-runner.hash"
@@ -59,8 +63,32 @@ class Fatal(Exception):
     """Permanent API error: retrying won't help."""
 
 
+class RateLimited(Exception):
+    """GitHub asked us to slow down: API calls for this PAT are paused until the limit resets."""
+
+
+def rate_limit_wait(e, msg):
+    """Seconds to wait if `e` is a rate-limit response, else None.
+
+    Secondary limits answer 403 (or 429) without `X-RateLimit-Remaining: 0`: without this check they
+    look like a PAT without permission and would block the entry for good. Order as GitHub documents it:
+    retry-after, then the primary limit's reset time, then at least a minute."""
+    if e.code not in (403, 429):
+        return None
+    if e.headers.get("Retry-After", "").isdigit():
+        return int(e.headers["Retry-After"])
+    if e.headers.get("X-RateLimit-Remaining") == "0":
+        reset = e.headers.get("X-RateLimit-Reset", "")
+        return int(reset) - time.time() + 1 if reset.isdigit() else 60
+    if e.code == 429 or "rate limit" in msg.lower():
+        return 60
+    return None
+
+
 class Group:
     """One runners.yaml repo entry: shared PAT, API scope and health state."""
+
+    paused = {}  # (api, pat) -> time API calls may resume: the rate limit is per PAT, not per entry
 
     def __init__(self, url, scope, pat, api):
         self.url, self.scope, self.pat, self.api = url, scope, pat, api
@@ -68,6 +96,19 @@ class Group:
         self.last_refresh, self.checked, self.fails = 0.0, False, 0
         self.blocked = None
         self.next_spawn = 0.0
+        self.etags = {}  # route -> (etag, response): a 304 doesn't count against the rate limit
+        self.token = None  # (registration token, reuse until)
+
+    @property
+    def paused_until(self):
+        return Group.paused.get((self.api, self.pat), 0.0)
+
+    def pause(self, wait, msg):
+        until = time.time() + max(wait, 5)
+        if until > self.paused_until:
+            if self.paused_until < time.time():
+                log(f"{self.url}: GitHub rate limit, pausing API calls for {int(until - time.time())}s: {msg}")
+            Group.paused[(self.api, self.pat)] = until
 
     def block(self, reason):
         if not self.blocked:
@@ -76,31 +117,61 @@ class Group:
                 "Fix it, then edit runners.yaml (URL/settings) or recreate the coordinator (new PAT).")
 
     def call(self, route, method="GET"):
-        req = urllib.request.Request(f"{self.api}/{route}", method=method, headers={
-            "Authorization": f"Bearer {self.pat}", "Accept": "application/vnd.github+json"})
+        if time.time() < self.paused_until:
+            raise RateLimited(f"API calls paused for {int(self.paused_until - time.time())}s")
+        headers = {"Authorization": f"Bearer {self.pat}", "Accept": "application/vnd.github+json"}
+        cached = self.etags.get(route) if method == "GET" else None
+        if cached:
+            headers["If-None-Match"] = cached[0]
+        req = urllib.request.Request(f"{self.api}/{route}", method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
                 body = r.read()
-                return json.loads(body) if body else None
+                data = json.loads(body) if body else None
+                if method == "GET" and r.headers.get("ETag"):
+                    if len(self.etags) > 2000:  # one per run polled: drop old runs now and then
+                        self.etags.clear()
+                    self.etags[route] = (r.headers["ETag"], data)
+                return data
         except urllib.error.HTTPError as e:
-            limited = e.headers.get("X-RateLimit-Remaining") == "0"
-            if e.code in HINTS and not limited:
-                try:
-                    msg = json.load(e).get("message", "")
-                except Exception:
-                    msg = ""
+            if e.code == 304 and cached:
+                return cached[1]
+            try:
+                msg = json.load(e).get("message", "")
+            except Exception:
+                msg = ""
+            wait = rate_limit_wait(e, msg)
+            if wait is not None:
+                self.pause(wait, msg)
+                raise RateLimited(f"{e.code} {route.split('?')[0]}: {msg}")
+            if e.code in HINTS:
                 raise Fatal(f"{HINTS[e.code]} [{e.code} {route.split('?')[0]}: {msg}]")
             raise
 
+    def pages(self, route, key, per_page=100):
+        """Items of a paginated list, fetched page by page as the caller consumes them."""
+        sep = "&" if "?" in route else "?"
+        for page in range(1, 101):
+            items = self.call(f"{route}{sep}per_page={per_page}&page={page}")[key]
+            yield from items
+            if len(items) < per_page:
+                return
+
+    def runners(self):
+        return list(self.pages(f"{self.scope}/actions/runners", "runners"))
+
     def refresh(self):
         """Poll runner list (doubles as PAT/URL preflight). True if fresh data was fetched."""
-        if self.blocked or time.time() - self.last_refresh < SCALE_INTERVAL:
+        if (self.blocked or time.time() - self.last_refresh < SCALE_INTERVAL
+                or time.time() < self.paused_until):
             return False
         self.last_refresh = time.time()
         try:
-            runners = self.call(f"{self.scope}/actions/runners?per_page=100")["runners"]
+            runners = self.runners()
         except Fatal as e:
             self.block(str(e))
+            return False
+        except RateLimited:  # logged by pause()
             return False
         except Exception as e:
             log(f"{self.url}: GitHub API error (will retry): {e}")
@@ -113,14 +184,18 @@ class Group:
         return True
 
     def registration_token(self):
-        """Short-lived (1h) token that can only register runners: runners never see the PAT."""
-        return self.call(f"{self.scope}/actions/runners/registration-token", method="POST")["token"]
+        """Short-lived (1h) token that can only register runners: runners never see the PAT.
+
+        Reused for 50 minutes, so a burst of spawns for a long queue costs one API call, not one per runner."""
+        if not self.token or time.time() >= self.token[1]:
+            token = self.call(f"{self.scope}/actions/runners/registration-token", method="POST")["token"]
+            self.token = (token, time.time() + 50 * 60)
+        return self.token[0]
 
     def deregister(self, name):
         """Remove a runner's registration (the container holds no PAT to do it itself)."""
         try:
-            runners = self.call(f"{self.scope}/actions/runners?per_page=100")["runners"]
-            for r in runners:
+            for r in self.runners():
                 if r["name"] == name:
                     self.call(f"{self.scope}/actions/runners/{r['id']}", method="DELETE")
                     log(f"{name}: deregistered")
@@ -342,6 +417,33 @@ def host_dns(image):
     return _host_dns
 
 
+def create_network(name, labels):
+    """Network for one runner and its daemon, on the first free /28 of DIND_SUBNET_POOL.
+
+    Left to Docker, each network takes a /16 or /20 from its default pools, which hold ~30: the 31st dind
+    runner on a host would fail to start."""
+    ids = docker("network", "ls", "-q").stdout.split()
+    res = docker("network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", *ids, check=False)
+    used = []
+    for s in res.stdout.split():
+        try:
+            net = ipaddress.ip_network(s, strict=False)
+        except ValueError:
+            continue
+        if net.version == DIND_SUBNET_POOL.version:
+            used.append(net)
+    for subnet in DIND_SUBNET_POOL.subnets(new_prefix=DIND_SUBNET_PREFIX):
+        if any(subnet.overlaps(u) for u in used):
+            continue
+        res = docker("network", "create", *labels, "--subnet", str(subnet), name, check=False)
+        if res.returncode == 0:
+            return
+        if "overlap" not in res.stderr:  # anything but losing a race for this subnet
+            raise subprocess.CalledProcessError(res.returncode, res.args, res.stdout, res.stderr)
+    raise subprocess.CalledProcessError(1, "network create", "",
+                                        f"no free /{DIND_SUBNET_PREFIX} left in DIND_SUBNET_POOL {DIND_SUBNET_POOL}")
+
+
 def start_sidecar(name, spec, dind_image):
     """Private Docker daemon for one runner: own network, TLS client certs, shared workspace.
 
@@ -349,7 +451,7 @@ def start_sidecar(name, spec, dind_image):
     runs --privileged unless `dind_runtime` (e.g. sysbox-runc) can run it unprivileged."""
     drop_sidecar(name)
     labels = ["--label", f"{SIDECAR_LABEL}={name}", "--label", f"{COORD_LABEL}={COORD_ID}"]
-    docker("network", "create", *labels, f"{name}-net")
+    create_network(f"{name}-net", labels)
     args = ["run", "-d", "--name", f"{name}-dind", *labels, "--network", f"{name}-net",
             "--network-alias", "docker", "-e", "DOCKER_TLS_CERTDIR=/certs",
             "-v", f"{name}-certs:/certs", "-v", f"{name}-work:{WORK_DIR}", *limits(spec)]
@@ -472,29 +574,65 @@ def check_registration(name, group):
         log(f"{name}: not online after {REGISTER_TIMEOUT}s, check `docker logs {name}`")
 
 
-def queued_jobs(pool):
-    """Queued jobs that target self-hosted runners."""
+def queued_jobs(pool, enough):
+    """Queued jobs that target self-hosted runners, counted up to `enough`.
+
+    Each run costs an API call to list its jobs, so counting a long queue in full would spend the rate
+    limit on jobs the pool has no room for anyway."""
     group, n = pool["group"], 0
+    if enough <= 0:
+        return 0
     for repo in pool["watch"]:
         for status in ("queued", "in_progress"):
-            runs = group.call(f"repos/{repo}/actions/runs?status={status}&per_page=100")["workflow_runs"]
-            for run in runs:
-                jobs = group.call(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
-                n += sum(1 for j in jobs if j["status"] == "queued" and "self-hosted" in j["labels"])
+            for run in group.pages(f"repos/{repo}/actions/runs?status={status}", "workflow_runs"):
+                for job in group.pages(f"repos/{repo}/actions/runs/{run['id']}/jobs", "jobs"):
+                    if job["status"] == "queued" and "self-hosted" in job["labels"]:
+                        n += 1
+                        if n >= enough:
+                            return n
     return n
+
+
+def scale_down(slug, group, alive, count):
+    """Remove `count` idle runners, deregistering each before stopping it.
+
+    The cached busy list is up to SCALE_INTERVAL old: a runner that just took a job looks idle there, and
+    stopping it kills the job. So check a fresh list, and deregister before stopping: a deregistered
+    runner takes no new job. If GitHub refuses the delete, the runner is kept."""
+    try:
+        runners = {r["name"]: r for r in group.runners()}
+    except Exception as e:
+        log(f"{slug}: cannot check which runners are idle (will retry): {e}")
+        return
+    for name in alive:
+        if count <= 0:
+            return
+        r = runners.get(name)
+        if not r or r["busy"]:  # still registering, or running a job
+            continue
+        try:
+            group.call(f"{group.scope}/actions/runners/{r['id']}", method="DELETE")
+        except Exception as e:
+            log(f"{name}: kept, could not deregister it: {e}")
+            continue
+        log(f"{name}: deregistered (idle)")
+        remove(name)
+        count -= 1
 
 
 def scale_pool(slug, pool, alive):
     group = pool["group"]
+    busy = group.busy & alive
     try:
-        queued = queued_jobs(pool)
+        queued = queued_jobs(pool, pool["max"] - len(busy))
     except Fatal as e:
         group.block(f"cannot read workflow runs: {e}")
+        return
+    except RateLimited:  # logged by pause()
         return
     except Exception as e:
         log(f"{slug}: GitHub API error (will retry): {e}")
         return
-    busy = group.busy & alive
     target = max(pool["min"], min(pool["max"], len(busy) + queued))
     if len(alive) < target and time.time() >= group.next_spawn:
         log(f"{slug}: queued={queued} busy={len(busy)} alive={len(alive)} -> +{target - len(alive)}")
@@ -502,14 +640,13 @@ def scale_pool(slug, pool, alive):
             if not start(f"{pool['prefix']}-{uuid.uuid4().hex[:6]}", pool["base"], group, pool=slug):
                 break
     elif len(alive) > target:
-        for name in [n for n in alive if n not in busy][: len(alive) - target]:
-            remove(name, group)
+        scale_down(slug, group, sorted(alive - busy), len(alive) - target)
 
 
 def idle(name, group):
     """Fresh check (not the cached list): replacing a runner that just took a job would kill the job."""
     try:
-        runners = group.call(f"{group.scope}/actions/runners?per_page=100")["runners"]
+        runners = group.runners()
     except Exception:
         return False
     return any(r["name"] == name and not r["busy"] for r in runners)
@@ -572,6 +709,8 @@ def down():
 
 
 def main():
+    if DIND_SUBNET_POOL.prefixlen > DIND_SUBNET_PREFIX:
+        sys.exit(f"DIND_SUBNET_POOL {DIND_SUBNET_POOL} is smaller than one /{DIND_SUBNET_PREFIX} network")
     if "--down" in sys.argv:
         down()
         return
