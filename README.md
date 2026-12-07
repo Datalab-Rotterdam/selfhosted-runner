@@ -110,7 +110,7 @@ cannot register.
 | `api_url` | repo/defaults | GitHub Enterprise API base URL |
 
 Coordinator env vars: `IMAGE_PULL_INTERVAL` (default 3600s, see [Image updates](#image-updates)), `POLL_INTERVAL` (default 5s), `SCALE_INTERVAL` (GitHub API poll for autoscale, default 15s),
-`COORDINATOR_ID` (default `default`; set a unique value per coordinator if several share one Docker host, otherwise they remove each other's runners and runner names must also differ via `name_prefix`), `STOP_TIMEOUT` (time for a runner to deregister on stop, default 60s), `REGISTER_TIMEOUT` (warn if a runner isn't online by then, default 120s), `MAX_FAILURES` (startup failures before a repo is blocked, default 3).
+`COORDINATOR_ID` (default `default`; set a unique value per coordinator if several share one Docker host, otherwise they remove each other's runners and runner names must also differ via `name_prefix`), `STOP_TIMEOUT` (time for a runner to deregister on stop, default 60s), `REGISTER_TIMEOUT` (warn if a runner isn't online by then, default 120s), `MAX_FAILURES` (startup failures before a repo is blocked, default 3), `DIND_SUBNET_POOL` (address range the `docker: dind` networks are carved from, one /28 each, default `172.16.0.0/16`; change it if your network uses that range, see [Docker in jobs](#docker-in-jobs)).
 
 ## Health checks and logs
 
@@ -126,7 +126,10 @@ No extra PAT permissions are needed: listing runners requires the same permissio
   registered and later stop (crash, finished ephemeral job) are simply restarted.
 - Blocked entries stay blocked until you edit `runners.yaml` or recreate the coordinator
   (`docker compose up -d --force-recreate coordinator`, needed after changing a PAT in `.env`).
-- Transient problems (network, rate limit, 5xx) are logged and retried.
+- Transient problems (network, 5xx) are logged and retried.
+- When GitHub rate-limits a PAT (primary or secondary limit), every entry using that PAT stops calling
+  the API until the limit resets (`Retry-After`, `X-RateLimit-Reset`, or a minute), then carries on.
+  Running runners are unaffected; autoscale just doesn't change size meanwhile.
 
 The coordinator, not Docker, restarts runners (they run without a Docker restart policy), so it survives
 reboots only as long as the coordinator itself does (`restart: unless-stopped`).
@@ -135,11 +138,16 @@ reboots only as long as the coordinator itself does (`restart: unless-stopped`).
 
 With `autoscale: {min, max}` the coordinator polls the GitHub API for queued jobs labelled `self-hosted`
 and keeps `clamp(busy + queued, min, max)` ephemeral runners alive. Each runner takes one job and its
-container is then removed; idle surplus runners are removed. Job labels aren't matched against your
+container is then removed; idle surplus runners are removed after a fresh check that they are
+idle, and deregistered before they are stopped so they can't take a job meanwhile. Job labels aren't matched against your
 `labels`, so use one pool per repo. With `min: 0`, the first job waits ~10-20s for a runner to start.
 
-GitHub has no org-wide queue API, so org autoscale polls only the repos in `watch_repos`. API calls grow
-with that list; raise `SCALE_INTERVAL` if you watch many.
+GitHub has no org-wide queue API, so org autoscale polls only the repos in `watch_repos`. Each poll
+costs one call per watched repo and status, plus one per run that may hold queued jobs, so cost grows with
+`watch_repos` and with activity. A long queue does not add to it: counting stops once the queue would fill
+`max`. Unchanged answers cost nothing (conditional requests), and runners share one registration token
+per hour. A PAT allows 5,000 calls an hour, shared by every entry that uses it; raise `SCALE_INTERVAL`
+if you watch many repos.
 
 ## Docker in jobs
 
@@ -148,7 +156,7 @@ images have and workflows assume: `build-essential` (cgo), `pkg-config`, `python
 archives), `zstd` and `file`. With `docker: dind`
 the coordinator starts, next to each runner:
 
-- a `docker:dind` daemon (`<runner>-dind`) on a network of its own (`<runner>-net`), reachable from the
+- a `docker:dind` daemon (`<runner>-dind`) on a network of its own (`<runner>-net`, a /28 from `DIND_SUBNET_POOL`), reachable from the
   runner only, over TLS with client certs from a per-runner volume (`DOCKER_HOST=tcp://docker:2376`);
 - a workspace volume mounted at the same path in runner and daemon, so
   `docker run -v "$GITHUB_WORKSPACE:/src" ...` works as on GitHub-hosted runners.
