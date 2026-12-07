@@ -138,8 +138,10 @@ reboots only as long as the coordinator itself does (`restart: unless-stopped`).
 
 With `autoscale: {min, max}` the coordinator polls the GitHub API for queued jobs labelled `self-hosted`
 and keeps `clamp(busy + queued, min, max)` ephemeral runners alive. Each runner takes one job and its
-container is then removed; idle surplus runners are removed after a fresh check that they are
-idle, and deregistered before they are stopped so they can't take a job meanwhile. Job labels aren't matched against your
+container is then removed. Idle surplus runners are removed, but GitHub marks a runner busy only some
+seconds after giving it a job, so a runner is kept while any unfinished job names it, while a fresh runner
+list shows it busy, or while its log shows a job running. It is deregistered before it is stopped, so it
+can't take a job meanwhile. Runners replaced after an image update get the same checks. Job labels aren't matched against your
 `labels`, so use one pool per repo. With `min: 0`, the first job waits ~10-20s for a runner to start.
 
 GitHub has no org-wide queue API, so org autoscale polls only the repos in `watch_repos`. Each poll
