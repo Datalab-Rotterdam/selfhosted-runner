@@ -574,31 +574,69 @@ def check_registration(name, group):
         log(f"{name}: not online after {REGISTER_TIMEOUT}s, check `docker logs {name}`")
 
 
-def queued_jobs(pool, enough):
-    """Queued jobs that target self-hosted runners, counted up to `enough`.
+def job_queue(pool, enough):
+    """-> (queued self-hosted jobs counted up to `enough`, runners GitHub gave a job, whether every run was read).
 
     Each run costs an API call to list its jobs, so counting a long queue in full would spend the rate
-    limit on jobs the pool has no room for anyway."""
-    group, n = pool["group"], 0
+    limit on jobs the pool has no room for anyway. A job names its runner as soon as GitHub assigns it,
+    while the runner list marks that runner busy only some seconds later: `assigned` is what keeps
+    scale-down off a runner that just got a job. A scan cut short has not seen every assignment."""
+    group, n, assigned = pool["group"], 0, set()
     if enough <= 0:
-        return 0
+        return 0, assigned, False
     for repo in pool["watch"]:
         for status in ("queued", "in_progress"):
             for run in group.pages(f"repos/{repo}/actions/runs?status={status}", "workflow_runs"):
                 for job in group.pages(f"repos/{repo}/actions/runs/{run['id']}/jobs", "jobs"):
-                    if job["status"] == "queued" and "self-hosted" in job["labels"]:
+                    if job["status"] == "completed":
+                        continue
+                    if job.get("runner_name"):
+                        assigned.add(job["runner_name"])
+                    elif job["status"] == "queued" and "self-hosted" in job["labels"]:
                         n += 1
                         if n >= enough:
-                            return n
-    return n
+                            return n, assigned, False
+    return n, assigned, True
+
+
+def running_job(name):
+    """Whether the runner's own log shows a job in progress: there is no API lag here.
+
+    The runner logs `Running job: <job>` when it takes one and `Job <job> completed with result: ...` when
+    it is done (an ephemeral runner then exits). A log that can't be read counts as busy."""
+    res = docker("logs", "--tail", "200", name, check=False)
+    if res.returncode:
+        return True
+    lines = res.stdout.splitlines()
+    started = max((i for i, line in enumerate(lines) if "Running job:" in line), default=-1)
+    done = max((i for i, line in enumerate(lines) if " completed with result:" in line), default=-1)
+    return started > done
+
+
+def retire(name, group, runner_id, why):
+    """Deregister an idle runner, then remove its container. True if it was removed.
+
+    Deregistered first, the runner takes no new job while it stops. A runner whose log shows a job is
+    kept: it finishes the job, and an ephemeral one then exits and is cleaned up by handle_exit."""
+    if running_job(name):
+        log(f"{name}: kept, its log shows a job running")
+        return False
+    try:
+        group.call(f"{group.scope}/actions/runners/{runner_id}", method="DELETE")
+    except Exception as e:
+        log(f"{name}: kept, could not deregister it: {e}")
+        return False
+    log(f"{name}: deregistered ({why})")
+    remove(name)
+    return True
 
 
 def scale_down(slug, group, alive, count):
-    """Remove `count` idle runners, deregistering each before stopping it.
+    """Remove `count` of the idle runners in `alive`.
 
-    The cached busy list is up to SCALE_INTERVAL old: a runner that just took a job looks idle there, and
-    stopping it kills the job. So check a fresh list, and deregister before stopping: a deregistered
-    runner takes no new job. If GitHub refuses the delete, the runner is kept."""
+    The busy lists are up to SCALE_INTERVAL old and the runner list lags behind job assignment, so check a
+    fresh list and each runner's log right before deregistering it (retire). If GitHub refuses the delete,
+    the runner is kept."""
     try:
         runners = {r["name"]: r for r in group.runners()}
     except Exception as e:
@@ -610,21 +648,15 @@ def scale_down(slug, group, alive, count):
         r = runners.get(name)
         if not r or r["busy"]:  # still registering, or running a job
             continue
-        try:
-            group.call(f"{group.scope}/actions/runners/{r['id']}", method="DELETE")
-        except Exception as e:
-            log(f"{name}: kept, could not deregister it: {e}")
-            continue
-        log(f"{name}: deregistered (idle)")
-        remove(name)
-        count -= 1
+        if retire(name, group, r["id"], "idle"):
+            count -= 1
 
 
 def scale_pool(slug, pool, alive):
     group = pool["group"]
     busy = group.busy & alive
     try:
-        queued = queued_jobs(pool, pool["max"] - len(busy))
+        queued, assigned, complete = job_queue(pool, pool["max"] - len(busy))
     except Fatal as e:
         group.block(f"cannot read workflow runs: {e}")
         return
@@ -633,23 +665,26 @@ def scale_pool(slug, pool, alive):
     except Exception as e:
         log(f"{slug}: GitHub API error (will retry): {e}")
         return
+    pool["assigned"] = assigned  # for image updates in reconcile()
+    busy |= assigned & alive
     target = max(pool["min"], min(pool["max"], len(busy) + queued))
     if len(alive) < target and time.time() >= group.next_spawn:
         log(f"{slug}: queued={queued} busy={len(busy)} alive={len(alive)} -> +{target - len(alive)}")
         for _ in range(target - len(alive)):
             if not start(f"{pool['prefix']}-{uuid.uuid4().hex[:6]}", pool["base"], group, pool=slug):
                 break
-    elif len(alive) > target:
+    elif len(alive) > target and complete:
+        # a cut-short scan only happens while the queue fills `max`: surplus runners then take jobs and exit
         scale_down(slug, group, sorted(alive - busy), len(alive) - target)
 
 
-def idle(name, group):
-    """Fresh check (not the cached list): replacing a runner that just took a job would kill the job."""
+def idle_id(name, group):
+    """The runner's id if a fresh list (not the cached one) shows it registered and idle, else None."""
     try:
         runners = group.runners()
     except Exception:
-        return False
-    return any(r["name"] == name and not r["busy"] for r in runners)
+        return None
+    return next((r["id"] for r in runners if r["name"] == name and not r["busy"]), None)
 
 
 def reconcile(fixed, pools):
@@ -675,9 +710,10 @@ def reconcile(fixed, pools):
         elif info["state"] != "running":
             handle_exit(name, info, group)
         elif (info["images"] != current.setdefault(info["hash"], images.resolve(spec)[2])
-              and name in registered and name not in group.busy and idle(name, group)):
-            remove(name, group)  # image updated; restarted below from the new one
-            continue
+              and name in registered and name not in group.busy
+              and name not in (pool or {}).get("assigned", ())
+              and (rid := idle_id(name, group)) and retire(name, group, rid, "image updated")):
+            continue  # restarted below from the new image
         else:
             check_registration(name, group)
             if pool:
