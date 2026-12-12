@@ -7,6 +7,9 @@ ephemeral runners spawned on demand, based on queued jobs reported by the GitHub
 Registration is verified with the same PAT the runners use (listing runners needs the same
 permission as registering them). Permanent errors (bad PAT, no access) and repeated startup
 failures block the repo instead of retrying forever.
+
+Docker runners pull Docker Hub images through one shared pull-through mirror, `cache: true` entries keep
+tool and package caches in a volume across jobs, and the disk check keeps both from filling Docker's disk.
 """
 import hashlib
 import io
@@ -40,13 +43,29 @@ COORD_ID = os.environ.get("COORDINATOR_ID", "default")  # set a unique id per co
 # a /28 per dind network: Docker's own pools hand out a /16 or /20 per network and run out after ~30
 DIND_SUBNET_POOL = ipaddress.ip_network(os.environ.get("DIND_SUBNET_POOL", "172.16.0.0/16"))
 DIND_SUBNET_PREFIX = 28
+# below this much free space on Docker's disk the coordinator frees space; below half of it, no runners start
+DISK_MIN_FREE = os.environ.get("DISK_MIN_FREE", "10%")
+DISK_CHECK_INTERVAL = int(os.environ.get("DISK_CHECK_INTERVAL", "60"))
 LABEL = "selfhosted-runner.managed"
 COORD_LABEL = "selfhosted-runner.coordinator"
 HASH_LABEL = "selfhosted-runner.hash"
 POOL_LABEL = "selfhosted-runner.pool"
 IMAGE_LABEL = "selfhosted-runner.images"  # image IDs the runner (and its daemon) were started from
 SIDECAR_LABEL = "selfhosted-runner.sidecar"  # value: the runner the dind daemon belongs to
+CACHE_LABEL = "selfhosted-runner.cache"  # value: the entry whose cache volume this is
+MIRROR_LABEL = "selfhosted-runner.mirror"
 DIND_IMAGE = "docker:29-dind"
+MIRROR_IMAGE = "registry:3"
+MIRROR = f"selfhosted-runner-mirror-{COORD_ID}"  # container and its volume
+CACHE_DIR = "/cache"
+# where tools look for their caches: the runner's tool cache (actions/setup-*), XDG_CACHE_HOME (Go build cache,
+# Playwright browsers, golangci-lint, buf, pip), the pnpm store and Go modules
+CACHE_ENV = {
+    "RUNNER_TOOL_CACHE": f"{CACHE_DIR}/toolcache",
+    "XDG_CACHE_HOME": f"{CACHE_DIR}/xdg",
+    "npm_config_store_dir": f"{CACHE_DIR}/pnpm-store",
+    "GOMODCACHE": f"{CACHE_DIR}/go-mod",
+}
 WORK_DIR = "/home/runner/actions-runner/_work"
 TOKEN_FILE = ".registration-token"  # in /home/runner; entrypoint.sh deletes it after registering
 RUNNER_UID = 1001
@@ -244,6 +263,7 @@ def parse(cfg):
     """-> (fixed: name -> (spec, group), pools: slug -> pool)"""
     defaults = cfg.get("defaults", {})
     image = cfg.get("image", "selfhosted-runner:local")
+    mirror = bool(cfg.get("registry_mirror", True))
     prefix = cfg.get("name_prefix", "runner")
     fixed, pools, seen = {}, {}, set()
     for repo in cfg["repos"]:
@@ -270,10 +290,14 @@ def parse(cfg):
             env["RUNNER_GROUP"] = opts["group"]
         if opts.get("api_url"):
             env["GITHUB_API_URL"] = opts["api_url"]
+        if opts.get("cache"):
+            env.update(CACHE_ENV)
         mode = opts.get("docker") or ("socket" if opts.get("docker_socket") else None)
         if mode not in (None, "socket", "dind"):
             raise ValueError(f"docker must be `dind` or `socket`: {url}")
-        base = {"image": image, "env": env, "docker": mode,
+        base = {"image": opts.get("image", image), "env": env, "docker": mode,
+                "cache": f"{prefix}-{slug}" if opts.get("cache") else None,
+                "mirror": mode == "dind" and mirror,
                 "dind_image": opts.get("dind_image", DIND_IMAGE),
                 "dind_runtime": opts.get("dind_runtime"),
                 "dind_dns": opts.get("dind_dns"),
@@ -317,6 +341,7 @@ class Images:
 
     def __init__(self):
         self.pinned, self.last_pull, self.warned = {}, {}, set()
+        self.replaced = set()  # image IDs no longer pinned: removed once no container uses them
 
     def image_id(self, ref):
         res = docker("image", "inspect", "--format", "{{.Id}}\t{{with .Config.Labels}}{{index . \"%s\"}}{{end}}" % PROTOCOL_LABEL,
@@ -350,6 +375,7 @@ class Images:
                 else:
                     if old:
                         log(f"{ref}: updated to {new[:19]}, replacing idle runners")
+                        self.replaced.add(old)
                     self.pinned[ref] = new
                     # own tag: an untagged image can be removed (pull moving the tag, image prune) while
                     # runners still need to be restarted from it
@@ -362,6 +388,13 @@ class Images:
         runner = self.refresh(spec["image"], True)
         dind = self.refresh(spec["dind_image"], False) if spec["docker"] == "dind" else ""
         return runner, dind, f"{runner}+{dind}"
+
+    def remove_replaced(self):
+        """Remove images that updates replaced. Docker refuses while a container (even a stopped one) still
+        uses one, or while it has another tag: those stay until the next try."""
+        for image_id in list(self.replaced):
+            if docker("rmi", image_id, check=False).returncode == 0 or self.image_id(image_id)[0] is None:
+                self.replaced.discard(image_id)
 
 
 images = Images()
@@ -390,6 +423,7 @@ def sidecars():
 def drop_sidecar(name):
     """Remove a runner's dind daemon, network and volumes (fresh daemon per runner)."""
     docker("rm", "-f", "-v", f"{name}-dind", check=False)
+    docker("network", "disconnect", "-f", f"{name}-net", MIRROR, check=False)  # else the network can't go
     docker("network", "rm", f"{name}-net", check=False)
     docker("volume", "rm", "-f", f"{name}-certs", f"{name}-work", check=False)
 
@@ -449,23 +483,228 @@ def create_network(name, labels):
                                         f"no free /{DIND_SUBNET_PREFIX} left in DIND_SUBNET_POOL {DIND_SUBNET_POOL}")
 
 
-def start_sidecar(name, spec, dind_image):
+def start_sidecar(name, spec, dind_image, cache):
     """Private Docker daemon for one runner: own network, TLS client certs, shared workspace.
 
     Jobs get no access to the host daemon (other runners, the coordinator and its PATs). The daemon
-    runs --privileged unless `dind_runtime` (e.g. sysbox-runc) can run it unprivileged."""
+    runs --privileged unless `dind_runtime` (e.g. sysbox-runc) can run it unprivileged. It pulls Docker
+    Hub images through the shared mirror, and mounts the entry's cache volume where the runner has it, so
+    `docker run -v /cache/...` in a job reaches the same files."""
     drop_sidecar(name)
     labels = ["--label", f"{SIDECAR_LABEL}={name}", "--label", f"{COORD_LABEL}={COORD_ID}"]
     create_network(f"{name}-net", labels)
     args = ["run", "-d", "--name", f"{name}-dind", *labels, "--network", f"{name}-net",
             "--network-alias", "docker", "-e", "DOCKER_TLS_CERTDIR=/certs",
             "-v", f"{name}-certs:/certs", "-v", f"{name}-work:{WORK_DIR}", *limits(spec)]
+    if cache:
+        args += ["-v", f"{cache}:{CACHE_DIR}"]
     if spec.get("dind_runtime"):
         args += ["--runtime", spec["dind_runtime"]]
     else:
         args += ["--privileged"]
-    dns = spec.get("dind_dns") or host_dns(spec["dind_image"])
-    docker(*args, dind_image, *(a for d in dns for a in ("--dns", d)))
+    daemon = [a for d in spec.get("dind_dns") or host_dns(spec["dind_image"]) for a in ("--dns", d)]
+    if spec.get("mirror"):
+        connect_mirror(name)
+        # a pull the mirror can't serve (mirror down, private image) goes to Docker Hub directly
+        daemon += ["--registry-mirror", "http://mirror:5000"]
+    docker(*args, dind_image, *daemon)
+
+
+def connect_mirror(name):
+    res = docker("network", "connect", "--alias", "mirror", f"{name}-net", MIRROR, check=False)
+    if res.returncode and "already exists" not in res.stderr:
+        log(f"{name}: cannot reach the registry mirror, pulling from Docker Hub: {res.stderr.strip()}")
+
+
+mirror_retry = 0.0
+
+
+def ensure_mirror():
+    """Run the Docker Hub pull-through cache the dind daemons share, from the current registry image.
+
+    In proxy mode the registry takes no pushes, so jobs cannot put images in it, and it drops what
+    nobody pulled for a week. The disk check empties it when space runs low."""
+    global mirror_retry
+    image = images.refresh(MIRROR_IMAGE, False)
+    res = docker("inspect", "--format", "{{.State.Running}}\t{{.Config.Image}}", MIRROR, check=False)
+    if res.stdout.strip() == f"true\t{image}" or time.time() < mirror_retry:
+        return
+    if res.returncode == 0:
+        log("restarting the registry mirror" if res.stdout.startswith("false") else "updating the registry mirror")
+        docker("rm", "-f", MIRROR, check=False)
+    else:
+        log("starting the registry mirror (Docker Hub pull-through cache)")
+    res = docker("run", "-d", "--name", MIRROR, "--label", f"{MIRROR_LABEL}=true", "--label", f"{COORD_LABEL}={COORD_ID}",
+                 "--restart", "unless-stopped", "-e", "REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io",
+                 # it joins every runner's network: it must not route between them
+                 "--sysctl", "net.ipv4.ip_forward=0",
+                 "-v", f"{MIRROR}:/var/lib/registry", image, check=False)
+    if res.returncode:
+        log(f"cannot start the registry mirror, dind runners pull from Docker Hub (retry in 5 minutes): {res.stderr.strip()}")
+        mirror_retry = time.time() + 300
+        return
+    for owner in sidecars():  # a new container has none of the old one's networks
+        connect_mirror(owner)
+
+
+def cache_volumes():
+    """-> {entry: [cache volume names, oldest first]} for this coordinator."""
+    res = docker("volume", "ls", "--filter", f"label={COORD_LABEL}={COORD_ID}", "--filter", f"label={CACHE_LABEL}",
+                 "--format", '{{.Name}}\t{{.Label "%s"}}' % CACHE_LABEL)
+    out = {}
+    def created(vol):  # <entry>-cache-<unix time>
+        n = vol[0].rsplit("-", 1)[-1]
+        return int(n) if n.isdigit() else 0
+    for name, entry in sorted((l.split("\t") for l in res.stdout.splitlines()), key=created):
+        out.setdefault(entry, []).append(name)
+    return out
+
+
+def cache_volume(entry):
+    """The entry's current cache volume: the newest one. Older ones were dropped by the disk check and are
+    removed once no runner uses them."""
+    vols = cache_volumes().get(entry)
+    return vols[-1] if vols else new_cache_volume(entry)
+
+
+def new_cache_volume(entry, after=None):
+    """Make a fresh, empty cache volume the entry's current one: runners started from now on use it."""
+    last = after.rsplit("-", 1)[-1] if after else ""
+    stamp = max(int(time.time()), int(last) + 1 if last.isdigit() else 0)
+    name = f"{entry}-cache-{stamp}"
+    docker("volume", "create", "--label", f"{CACHE_LABEL}={entry}", "--label", f"{COORD_LABEL}={COORD_ID}", name)
+    return name
+
+
+def remove_old_caches(entries):
+    """Remove cache volumes that are no longer current, or whose entry no longer has `cache: true`.
+    Docker refuses while a runner still uses one: it is tried again on the next check."""
+    for entry, vols in cache_volumes().items():
+        for name in vols if entry not in entries else vols[:-1]:
+            if docker("volume", "rm", name, check=False).returncode == 0:
+                log(f"removed cache volume {name}")
+
+
+def parse_size(text):
+    """Docker's sizes ("75.34MB", "1.2GB", "0B": decimal units) -> bytes."""
+    m = re.fullmatch(r"([\d.]+)\s*([kKMGTP]?)B", text.strip())
+    return float(m.group(1)) * 1000 ** " kMGTP".index(m.group(2).replace("K", "k") or " ") if m else 0
+
+
+def parse_min_free(text):
+    """DISK_MIN_FREE ("10%", "50g", "500m" or bytes) -> function of the disk size giving bytes."""
+    v = text.strip().lower()
+    if v.endswith("%"):
+        pct = float(v[:-1])
+        return lambda total: total * pct / 100
+    units = {"k": 2 ** 10, "m": 2 ** 20, "g": 2 ** 30, "t": 2 ** 40}
+    n = float(v[:-1]) * units[v[-1]] if v[-1:] in units else float(v)
+    return lambda total: n
+
+
+def gib(n):
+    return f"{n / 2 ** 30:.1f} GiB"
+
+
+class Disk:
+    """Keeps Docker's disk from filling up with what the coordinator adds to it.
+
+    Every DISK_CHECK_INTERVAL it removes images that updates replaced and cache volumes nobody uses any
+    more. Below DISK_MIN_FREE it also removes old runner images, empties the registry mirror and drops
+    the biggest cache volume (at most one per 10 minutes: a dropped cache frees its space only once the
+    runners using it are gone). Below half of DISK_MIN_FREE no runner is started until space is freed."""
+
+    def __init__(self):
+        self.min_free = None  # from DISK_MIN_FREE on first use: main() reports a bad value
+        self.last, self.low, self.critical, self.dropped = 0.0, False, False, 0.0
+        self.root, self.helper = None, None
+
+    def free(self):
+        """-> (free bytes, disk size) of the filesystem holding Docker's data, or None if unknown."""
+        if self.root is None:
+            self.root = docker("info", "--format", "{{.DockerRootDir}}").stdout.strip()
+            # in a container, the host path is only visible to a container that mounts it: use our own image
+            me = docker("inspect", "--format", "{{.Image}}", os.environ.get("HOSTNAME", ""), check=False)
+            self.helper = me.stdout.strip() if me.returncode == 0 else None
+        if not self.helper:
+            st = os.statvfs(self.root)
+            return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
+        res = docker("run", "--rm", "--network", "none", "--log-driver", "none", "-v", f"{self.root}:/docker-root:ro",
+                     "--entrypoint", "df", self.helper, "-Pk", "/docker-root", check=False)
+        fields = res.stdout.splitlines()[-1].split() if res.returncode == 0 and res.stdout.strip() else []
+        if len(fields) < 4:
+            log(f"cannot read free disk space of {self.root}: {res.stderr.strip()}")
+            return None
+        return int(fields[3]) * 1024, int(fields[1]) * 1024
+
+    def check(self, entries, mirror):
+        """entries: cache entries in use (they keep their current volume); mirror: whether it is in use."""
+        if DISK_CHECK_INTERVAL <= 0 or time.time() - self.last < DISK_CHECK_INTERVAL:
+            return
+        self.last = time.time()
+        try:
+            self._check(entries, mirror)
+        except Exception as e:  # never stop the runners being looked after
+            log(f"disk check failed (will retry): {e}")
+
+    def _check(self, entries, mirror):
+        self.min_free = self.min_free or parse_min_free(DISK_MIN_FREE)
+        images.remove_replaced()
+        remove_old_caches(entries)
+        if not mirror:
+            docker("rm", "-f", MIRROR, check=False)
+            docker("volume", "rm", MIRROR, check=False)
+        measured = self.free()
+        if not measured:
+            return
+        free, total = measured
+        need = self.min_free(total)
+        if free < need:
+            if not self.low:
+                log(f"Docker's disk ({self.root}) is low: {gib(free)} of {gib(total)} free, want {gib(need)}; freeing space")
+            self.low = True
+            free = self.reclaim(free, need, total, entries)
+        elif self.low:
+            log(f"Docker's disk has space again: {gib(free)} free")
+            self.low = False
+        critical = free < need / 2
+        if critical != self.critical:
+            log(f"Docker's disk has {gib(free)} free, under half of {gib(need)}: not starting runners until space is freed"
+                if critical else "starting runners again")
+        self.critical = critical
+
+    def reclaim(self, free, need, total, entries):
+        """Free space step by step, cheapest loss first, until there is enough. -> free bytes after."""
+        def measure():
+            m = self.free()
+            return m[0] if m else free
+        res = docker("image", "prune", "-f", "--filter", f"label={PROTOCOL_LABEL}", check=False)
+        if res.returncode == 0 and (freed := res.stdout.strip().splitlines()[-1:]) and not freed[0].endswith(" 0B"):
+            log(f"removed unused runner images: {freed[0]}")
+            if (free := measure()) >= need:
+                return free
+        sizes = {}
+        df = docker("system", "df", "-v", "--format", "{{json .Volumes}}", check=False)
+        if df.returncode == 0:
+            sizes = {v["Name"]: parse_size(v.get("Size", "0B")) for v in json.loads(df.stdout or "[]") or []}
+        if sizes.get(MIRROR, 0) > 0:
+            log(f"emptying the registry mirror ({gib(sizes[MIRROR])})")
+            docker("rm", "-f", MIRROR, check=False)
+            docker("volume", "rm", MIRROR, check=False)  # ensure_mirror starts a new, empty one
+            if (free := measure()) >= need:
+                return free
+        current = {vols[-1]: entry for entry, vols in cache_volumes().items() if entry in entries}
+        if current and time.time() - self.dropped >= 600:
+            name = max(current, key=lambda v: sizes.get(v, 0))
+            if sizes.get(name, 0) > 0:
+                self.dropped = time.time()
+                new_cache_volume(current[name], after=name)
+                log(f"dropped cache volume {name} ({gib(sizes[name])}): new runners get an empty one, "
+                    "it is removed once no runner uses it")
+        return free
+
+
+disk = Disk()
 
 
 def forget(name):
@@ -486,6 +725,8 @@ def remove(name, group=None):
 
 
 def start(name, spec, group, pool=""):
+    if disk.critical:  # logged by the disk check
+        return False
     log(f"starting {name}")
     forget(name)
     try:
@@ -511,11 +752,19 @@ def start(name, spec, group, pool=""):
         args += ["--network", f"{name}-net", "-v", f"{name}-certs:/certs:ro", "-v", f"{name}-work:{WORK_DIR}"]
     elif spec["docker"] == "socket":
         args += ["-v", "/var/run/docker.sock:/var/run/docker.sock"]
+    try:
+        cache = cache_volume(spec["cache"]) if spec.get("cache") else None
+    except subprocess.CalledProcessError as e:
+        log(f"{name}: cannot create its cache volume (will retry): {e.stderr.strip()}")
+        next_try[name] = group.next_spawn = time.time() + 30
+        return False
+    if cache:
+        args += ["-v", f"{cache}:{CACHE_DIR}"]
     for k in env:
         args += ["-e", k]  # value passed via subprocess env, not argv
     try:
         if spec["docker"] == "dind":
-            start_sidecar(name, spec, dind_image)
+            start_sidecar(name, spec, dind_image, cache)
         docker(*args, runner_image, env=env)
         proto = docker("inspect", "--format", '{{with .Config.Labels}}{{index . "%s"}}{{end}}' % PROTOCOL_LABEL, name).stdout.strip()
         if proto != PROTOCOL:
@@ -733,6 +982,12 @@ def idle_id(name, group):
 
 def reconcile(fixed, pools):
     groups = {id(g): g for _, g in fixed.values()} | {id(p["group"]): p["group"] for p in pools.values()}
+    specs = [s for s, _ in fixed.values()] + [p["base"] for p in pools.values()]
+    mirror = any(s.get("mirror") for s in specs)
+    if mirror:
+        ensure_mirror()
+    if specs:  # no entries: no config loaded yet, so no telling which caches are still wanted
+        disk.check({s["cache"] for s in specs if s.get("cache")}, mirror)
     refreshed = {id(g): g.refresh() for g in groups.values()}
     current = {}  # spec hash -> image label runners should carry
 
@@ -800,11 +1055,16 @@ def down():
                   f"label={COORD_LABEL}={COORD_ID}", "--format", '{{.Label "%s"}}' % SIDECAR_LABEL)
     for owner in set(sidecars()) | set(nets.stdout.split()):
         drop_sidecar(owner)
+    docker("rm", "-f", MIRROR, check=False)  # its volume and the cache volumes stay for the next start
 
 
 def main():
     if DIND_SUBNET_POOL.prefixlen > DIND_SUBNET_PREFIX:
         sys.exit(f"DIND_SUBNET_POOL {DIND_SUBNET_POOL} is smaller than one /{DIND_SUBNET_PREFIX} network")
+    try:
+        parse_min_free(DISK_MIN_FREE)
+    except (ValueError, IndexError):
+        sys.exit(f"DISK_MIN_FREE must be a percentage (10%), a size (50g, 500m) or bytes: {DISK_MIN_FREE!r}")
     if "--down" in sys.argv:
         down()
         return
