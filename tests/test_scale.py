@@ -24,6 +24,7 @@ class FakeGroup:
     def __init__(self, runners, runs=(), busy=()):
         self.list = [{"id": i + 1, "name": n, "busy": n in busy, "status": "online"} for i, n in enumerate(runners)]
         self.busy, self.online = set(busy), set(runners)
+        self.labels, self.checked, self.next_spawn = {n: {"self-hosted"} for n in runners}, True, 0.0
         self.runs = {"queued": [], "in_progress": []}
         for status, jobs in runs:
             self.runs[status].append({"id": len(self.runs["queued"]) + len(self.runs["in_progress"]) + 1, "jobs": jobs})
@@ -56,6 +57,8 @@ class ScaleTest(unittest.TestCase):
             mock.patch.object(c, "remove", lambda name, group=None: self.removed.append(name)),
             mock.patch.object(c, "start", mock.Mock(return_value=True)),
             mock.patch.object(c, "log", lambda msg: None),
+            mock.patch.object(c, "SCALE_DOWN_DELAY", 0),  # the delay has its own tests (test_churn.py)
+            mock.patch.dict(c.idle_since, clear=True),
         ]
         for p in patches:
             p.start()
