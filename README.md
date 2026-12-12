@@ -222,11 +222,13 @@ runners and their dind daemons, and points tools at it:
 | `npm_config_store_dir=/cache/pnpm-store` | pnpm |
 | `GOMODCACHE=/cache/go-mod` | Go modules |
 
-With these in place, turn off the actions' own cache (`cache: false` in `setup-go`, no `cache:` in
-`setup-node`): it would upload and restore the same files through GitHub on every job. Containers that
-jobs start can use the cache too, at the same path: `docker run -v /cache/docker-go-mod:/go/pkg/mod ...`.
-Give them their own subdirectory, since they write as their own user (often root) and the runner's tools
-then could not write there.
+With these in place, turn off the actions' own cache (`cache: false` in `setup-go`, no `cache:` and
+`package-manager-cache: false` in `setup-node`, `skip-cache: true` in `golangci-lint-action`): it would
+upload and restore the same files through GitHub on every job. Containers that jobs start can use the
+cache too, at the same path: `docker run -v /cache/docker-go-mod:/go/pkg/mod ...`. Give them their own
+subdirectory, since they write as their own user (often root) and the runner's tools then could not
+write there. The same goes for tools a job runs as root with `sudo`, e.g.
+`sudo env GOMODCACHE="$(go env GOMODCACHE)-root" GOCACHE="$(go env GOCACHE)-root" go test ...`.
 
 Every job of the entry, including pull requests, reads and writes the same cache, and its runners run
 concurrently (Go, pnpm and Playwright handle that). A job can leave files in the cache that later jobs
