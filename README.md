@@ -62,7 +62,8 @@ runs-on: self-hosted
 ```
 
 **5. Change anything** by editing `runners.yaml` (add repos, change `replicas`, labels...). Changes apply
-within seconds; changed runners are recreated, removed ones deregister.
+within seconds: changed runners are recreated and removed ones deregister, idle ones at once and busy ones
+once their job is done.
 
 **Stop everything:**
 ```sh
@@ -109,7 +110,7 @@ cannot register.
 | `docker_socket` | repo/defaults | old spelling of `docker: socket` |
 | `api_url` | repo/defaults | GitHub Enterprise API base URL |
 
-Coordinator env vars: `IMAGE_PULL_INTERVAL` (default 3600s, see [Image updates](#image-updates)), `POLL_INTERVAL` (default 5s), `SCALE_INTERVAL` (GitHub API poll for autoscale, default 15s),
+Coordinator env vars: `IMAGE_PULL_INTERVAL` (default 3600s, see [Image updates](#image-updates)), `POLL_INTERVAL` (default 5s), `SCALE_INTERVAL` (GitHub API poll for autoscale, default 15s), `SCALE_DOWN_DELAY` (how long a surplus autoscaled runner stays idle before it is removed, default 300s, see [Autoscale](#autoscale)),
 `COORDINATOR_ID` (default `default`; set a unique value per coordinator if several share one Docker host, otherwise they remove each other's runners and runner names must also differ via `name_prefix`), `STOP_TIMEOUT` (time for a runner to deregister on stop, default 60s), `REGISTER_TIMEOUT` (warn if a runner isn't online by then, default 120s), `MAX_FAILURES` (startup failures before a repo is blocked, default 3), `DIND_SUBNET_POOL` (address range the `docker: dind` networks are carved from, one /28 each, default `172.16.0.0/16`; change it if your network uses that range, see [Docker in jobs](#docker-in-jobs)).
 
 ## Health checks and logs
@@ -141,8 +142,16 @@ and keeps `clamp(busy + queued, min, max)` ephemeral runners alive. Each runner 
 container is then removed. Idle surplus runners are removed, but GitHub marks a runner busy only some
 seconds after giving it a job, so a runner is kept while any unfinished job names it, while a fresh runner
 list shows it busy, or while its log shows a job running. It is deregistered before it is stopped, so it
-can't take a job meanwhile. Runners replaced after an image update get the same checks. Job labels aren't matched against your
+can't take a job meanwhile. Still, GitHub can hand a runner a job in the moment it is removed (the job then
+fails after 10 minutes with "lost communication"), so surplus runners are removed only after
+`SCALE_DOWN_DELAY` (5 minutes) idle: a runner that may still get a job is kept until the queue has been
+empty for a while. Runners replaced after an image update get the same checks. Job labels aren't matched against your
 `labels`, so use one pool per repo. With `min: 0`, the first job waits ~10-20s for a runner to start.
+
+**Several Docker hosts for one org or repo:** run a coordinator on each, with its own `name_prefix`, and
+set each `autoscale.max` to what its host can run at once (a dind job with tests can keep a few CPUs
+busy; an overloaded host makes timing-sensitive tests fail). Each coordinator counts the other's idle
+runners with the same labels as capacity for queued jobs, so they don't both start a runner per job.
 
 GitHub has no org-wide queue API, so org autoscale polls only the repos in `watch_repos`. Each poll
 costs one call per watched repo and status, plus one per run that may hold queued jobs, so cost grows with

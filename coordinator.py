@@ -29,6 +29,9 @@ import yaml
 CONFIG = Path(os.environ.get("RUNNERS_CONFIG", "/config/runners.yaml"))
 INTERVAL = int(os.environ.get("POLL_INTERVAL", "5"))
 SCALE_INTERVAL = int(os.environ.get("SCALE_INTERVAL", "15"))  # GitHub API polling
+# an autoscaled runner is removed only after it stayed surplus and idle this long: every removal can race
+# GitHub handing it a job, so a runner that may still get one is kept for a while
+SCALE_DOWN_DELAY = int(os.environ.get("SCALE_DOWN_DELAY", "300"))
 STOP_TIMEOUT = os.environ.get("STOP_TIMEOUT", "60")  # time for runner to deregister
 REGISTER_TIMEOUT = int(os.environ.get("REGISTER_TIMEOUT", "120"))  # warn if not online by then
 MAX_FAILURES = int(os.environ.get("MAX_FAILURES", "3"))  # startup failures before blocking
@@ -57,6 +60,7 @@ HINTS = {
 }
 
 started_at, registered, warned, next_try = {}, set(), set(), {}
+idle_since, noted = {}, set()  # surplus idle runner -> since when; runners kept for a job, logged once
 
 
 class Fatal(Exception):
@@ -92,7 +96,7 @@ class Group:
 
     def __init__(self, url, scope, pat, api):
         self.url, self.scope, self.pat, self.api = url, scope, pat, api
-        self.online, self.busy = set(), set()
+        self.online, self.busy, self.labels = set(), set(), {}
         self.last_refresh, self.checked, self.fails = 0.0, False, 0
         self.blocked = None
         self.next_spawn = 0.0
@@ -178,6 +182,7 @@ class Group:
             return False
         self.online = {r["name"] for r in runners if r["status"] == "online"}
         self.busy = {r["name"] for r in runners if r["busy"]}
+        self.labels = {r["name"]: {l["name"].lower() for l in r.get("labels", [])} for r in runners}
         if not self.checked:
             log(f"{self.url}: PAT ok, {len(runners)} runner(s) registered")
         self.checked = True
@@ -464,9 +469,10 @@ def start_sidecar(name, spec, dind_image):
 
 
 def forget(name):
-    for s in (registered, warned):
+    for s in (registered, warned, noted):
         s.discard(name)
     started_at.pop(name, None)
+    idle_since.pop(name, None)
 
 
 def remove(name, group=None):
@@ -642,14 +648,49 @@ def scale_down(slug, group, alive, count):
     except Exception as e:
         log(f"{slug}: cannot check which runners are idle (will retry): {e}")
         return
+    now = time.time()
     for name in alive:
         if count <= 0:
             return
         r = runners.get(name)
         if not r or r["busy"]:  # still registering, or running a job
+            idle_since.pop(name, None)
+            continue
+        # ephemeral: a runner idle now and SCALE_DOWN_DELAY ago ran no job in between (it would have exited)
+        if now - idle_since.setdefault(name, now) < SCALE_DOWN_DELAY:
             continue
         if retire(name, group, r["id"], "idle"):
             count -= 1
+
+
+def spare_runners(group, alive, assigned):
+    """Idle runners of the repo or org that are not this pool's (another coordinator's, on another Docker
+    host, or registered by hand) and carry every label this pool's runners have: they take queued jobs
+    as well. Without counting them, two coordinators for one org both start a runner for every queued
+    job, and remove the surplus again, and each removal can race GitHub handing that runner a job."""
+    own = [group.labels[n] for n in alive if n in group.labels]
+    if not own:  # none of ours registered yet: nothing to compare labels with
+        return 0
+    need = set.intersection(*own)
+    return sum(1 for n in (group.online - group.busy) - alive - assigned if need <= group.labels.get(n, set()))
+
+
+def replace_when_idle(name, group, pool, why):
+    """Remove a runner that has to be replaced (its settings changed) once it runs no job. True if removed.
+
+    A runner never seen online has no job to lose once REGISTER_TIMEOUT has passed (after a coordinator
+    restart, once the runner list has been read); one that is online goes through retire()."""
+    if running_job(name):  # its own log: no API lag
+        return False
+    if name in group.online:
+        if name in group.busy or name in (pool or {}).get("assigned", ()):
+            return False
+        rid = idle_id(name, group)
+        return bool(rid) and retire(name, group, rid, why)
+    if group.checked and time.time() - started_at.get(name, 0) > REGISTER_TIMEOUT:
+        remove(name, group)
+        return True
+    return False
 
 
 def scale_pool(slug, pool, alive):
@@ -667,9 +708,12 @@ def scale_pool(slug, pool, alive):
         return
     pool["assigned"] = assigned  # for image updates in reconcile()
     busy |= assigned & alive
-    target = max(pool["min"], min(pool["max"], len(busy) + queued))
+    for name in busy:
+        idle_since.pop(name, None)
+    spare = spare_runners(group, alive, assigned)
+    target = max(pool["min"], min(pool["max"], len(busy) + max(0, queued - spare)))
     if len(alive) < target and time.time() >= group.next_spawn:
-        log(f"{slug}: queued={queued} busy={len(busy)} alive={len(alive)} -> +{target - len(alive)}")
+        log(f"{slug}: queued={queued} busy={len(busy)} alive={len(alive)} other idle={spare} -> +{target - len(alive)}")
         for _ in range(target - len(alive)):
             if not start(f"{pool['prefix']}-{uuid.uuid4().hex[:6]}", pool["base"], group, pool=slug):
                 break
@@ -703,9 +747,23 @@ def reconcile(fixed, pools):
         elif name in fixed:
             (spec, group) = fixed[name]
         else:
-            remove(name)  # no longer in config
+            # no longer in config, so no PAT to ask GitHub with: its log decides, and a job it runs ends first
+            if info["state"] == "running" and running_job(name):
+                if name not in noted:
+                    noted.add(name)
+                    log(f"{name}: no longer in config, removed once its job is done")
+                continue
+            remove(name)
             continue
-        if info["hash"] != spec_hash(spec):
+        if info["hash"] != spec_hash(spec) and info["state"] == "running":
+            if not replace_when_idle(name, group, pool, "settings changed"):
+                if name not in noted:
+                    noted.add(name)
+                    log(f"{name}: settings changed, replaced once it runs no job")
+                check_registration(name, group)
+                if pool:
+                    alive[info["pool"]].add(name)
+        elif info["hash"] != spec_hash(spec):
             remove(name, group)
         elif info["state"] != "running":
             handle_exit(name, info, group)
@@ -751,7 +809,7 @@ def main():
         down()
         return
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # leave runners running
-    fixed, pools, last = {}, {}, None
+    fixed, pools, last, loaded = {}, {}, None, False
     coord_checked = 0.0
     while True:
         raw = None
@@ -763,8 +821,9 @@ def main():
             if raw != last:
                 log(f"loading {CONFIG}")
                 fixed, pools = parse(yaml.safe_load(raw))
-                last = raw
-            reconcile(fixed, pools)
+                last, loaded = raw, True
+            if loaded:  # a config that never loaded must not read as "no runners wanted"
+                reconcile(fixed, pools)
         except Exception as e:  # keep last good config on bad edits
             log(f"error: {e}")
             last = None if raw is None else raw
