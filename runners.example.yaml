@@ -7,12 +7,14 @@ defaults:
   ephemeral: false      # true = fresh runner per job
   # docker: dind        # per-runner Docker daemon over TLS (pair with ephemeral: true); see README
   # docker: socket      # host docker.sock: workflows get root on the host, avoid
+  # cache: true         # tool/package caches kept across jobs (setup-*, pnpm, Go, Playwright); see README
 
 repos:
   - url: https://github.com/Datalab-Rotterdam/foo
     pat_env: GH_PAT_FOO   # env var (in .env) holding a PAT
     replicas: 3
     labels: [docker, gpu]
+    # image: ghcr.io/your-org/foo-runner:latest   # FROM the runner image, plus this repo's packages
 
   - url: https://github.com/Datalab-Rotterdam/bar
     pat_env: GH_PAT_BAR

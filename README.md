@@ -7,6 +7,8 @@ and scales runner containers to match, optionally spawning runners only while jo
 - Config in `runners.yaml`, live-reloaded on edit
 - Multiple repos or org-level runners, N replicas each
 - Autoscale on pending jobs (ephemeral runners, scale to zero)
+- Caches that outlive the job: a Docker Hub mirror for job containers, and tool and package caches per repo,
+  kept within a disk budget
 - Runners register themselves from a PAT (no expiring tokens to paste) and deregister on stop
 - Multi-arch images (amd64/arm64) on GHCR
 
@@ -90,7 +92,8 @@ cannot register.
 
 | key | scope | meaning |
 |---|---|---|
-| `image` | top | runner image (default `selfhosted-runner:local`, see [Building locally](#building-locally)) |
+| `image` | top/repo/defaults | runner image (default `selfhosted-runner:local`, see [Building locally](#building-locally)); per repo for an image with that repo's packages, see [Caches](#caches) |
+| `registry_mirror` | top | `false` turns off the Docker Hub mirror for `docker: dind` runners (default on, see [Caches](#caches)) |
 | `name_prefix` | top | runner name prefix (default `runner`) |
 | `defaults` | top | any per-repo key below, applied to every repo unless overridden |
 | `url` | repo | repo URL, or org URL for org-level runners |
@@ -101,6 +104,7 @@ cannot register.
 | `labels` | repo/defaults | extra runner labels |
 | `group` | repo/defaults | runner group (org runners) |
 | `ephemeral` | repo/defaults | one job per runner, then a fresh one |
+| `cache` | repo/defaults | `true`: tool and package caches kept across jobs in a volume per entry (see [Caches](#caches)) |
 | `docker` | repo/defaults | `dind`: each runner gets its own Docker daemon (see [Docker in jobs](#docker-in-jobs)); `socket`: mount the host socket (unsafe) |
 | `dind_image` | repo/defaults | daemon image for `docker: dind` (default `docker:29-dind`) |
 | `dind_runtime` | repo/defaults | container runtime for the daemon, e.g. `sysbox-runc`; without it the daemon runs `--privileged` |
@@ -111,7 +115,8 @@ cannot register.
 | `api_url` | repo/defaults | GitHub Enterprise API base URL |
 
 Coordinator env vars: `IMAGE_PULL_INTERVAL` (default 3600s, see [Image updates](#image-updates)), `POLL_INTERVAL` (default 5s), `SCALE_INTERVAL` (GitHub API poll for autoscale, default 15s), `SCALE_DOWN_DELAY` (how long a surplus autoscaled runner stays idle before it is removed, default 300s, see [Autoscale](#autoscale)),
-`COORDINATOR_ID` (default `default`; set a unique value per coordinator if several share one Docker host, otherwise they remove each other's runners and runner names must also differ via `name_prefix`), `STOP_TIMEOUT` (time for a runner to deregister on stop, default 60s), `REGISTER_TIMEOUT` (warn if a runner isn't online by then, default 120s), `MAX_FAILURES` (startup failures before a repo is blocked, default 3), `DIND_SUBNET_POOL` (address range the `docker: dind` networks are carved from, one /28 each, default `172.16.0.0/16`; change it if your network uses that range, see [Docker in jobs](#docker-in-jobs)).
+`COORDINATOR_ID` (default `default`; set a unique value per coordinator if several share one Docker host, otherwise they remove each other's runners and runner names must also differ via `name_prefix`), `STOP_TIMEOUT` (time for a runner to deregister on stop, default 60s), `REGISTER_TIMEOUT` (warn if a runner isn't online by then, default 120s), `MAX_FAILURES` (startup failures before a repo is blocked, default 3), `DIND_SUBNET_POOL` (address range the `docker: dind` networks are carved from, one /28 each, default `172.16.0.0/16`; change it if your network uses that range, see [Docker in jobs](#docker-in-jobs)),
+`DISK_MIN_FREE` (default `10%`; or a size such as `50g`) and `DISK_CHECK_INTERVAL` (default 60s, `0` = off), see [Disk space](#disk-space).
 
 ## Health checks and logs
 
@@ -187,11 +192,79 @@ What this isolates, and what it does not:
 
 - Jobs cannot reach the host daemon, so they cannot see or control other runners or the coordinator
   (whose environment holds every PAT). With `docker: socket` they can, and that is root on the host.
+- The [Docker Hub mirror](#caches) is the one container on every runner's network. Jobs reach only its
+  registry API, which takes no pushes, and it does not route between the networks.
 - Without `dind_runtime` the daemon runs `--privileged`, so jobs can run privileged containers
   (needed for cgroup, mount and loop-device tests). A job that sets out to can escape a privileged
   container onto the Docker host. Treat the host as belonging to the repos it serves, and only attach
   private repos you trust. For a hard boundary install [Sysbox](https://github.com/nestybox/sysbox) and
   set `dind_runtime: sysbox-runc`, or run the coordinator inside a dedicated VM.
+
+## Caches
+
+A runner, and with `docker: dind` its daemon, start empty: every job downloads its tools, packages and
+images again. Three things keep them:
+
+**Docker Hub mirror** (on for `docker: dind`). The coordinator runs one `registry:3` pull-through cache
+(`selfhosted-runner-mirror-<COORDINATOR_ID>`) that every dind daemon pulls Docker Hub images through, so
+`docker run golang:...` in a job is served from the host after the first pull, and Docker Hub's pull limit
+for anonymous users is spent once per image instead of once per job. Only Docker Hub is mirrored. Jobs
+cannot push to it. A pull it cannot serve (mirror down, a private image) goes to Docker Hub directly. Images
+nobody pulled for a week are dropped. Turn it off with `registry_mirror: false`.
+
+**`cache: true`** gives the entry a volume (`<name_prefix>-<repo>-cache-<n>`) mounted at `/cache` in its
+runners and their dind daemons, and points tools at it:
+
+| variable | used by |
+|---|---|
+| `RUNNER_TOOL_CACHE=/cache/toolcache` | `actions/setup-node`, `setup-go`, `setup-python`... (no download once a version is there) |
+| `XDG_CACHE_HOME=/cache/xdg` | Go build cache, Playwright browsers, golangci-lint, buf, pip |
+| `npm_config_store_dir=/cache/pnpm-store` | pnpm |
+| `GOMODCACHE=/cache/go-mod` | Go modules |
+
+With these in place, turn off the actions' own cache (`cache: false` in `setup-go`, no `cache:` and
+`package-manager-cache: false` in `setup-node`, `skip-cache: true` in `golangci-lint-action`): it would
+upload and restore the same files through GitHub on every job. Containers that jobs start can use the
+cache too, at the same path: `docker run -v /cache/docker-go-mod:/go/pkg/mod ...`. Give them their own
+subdirectory, since they write as their own user (often root) and the runner's tools then could not
+write there. The same goes for tools a job runs as root with `sudo`, e.g.
+`sudo env GOMODCACHE="$(go env GOMODCACHE)-root" GOCACHE="$(go env GOCACHE)-root" go test ...`.
+
+Every job of the entry, including pull requests, reads and writes the same cache, and its runners run
+concurrently (Go, pnpm and Playwright handle that). A job can leave files in the cache that later jobs
+use, so only turn it on for repos whose pull requests you trust, as with self-hosted runners in general.
+Entries never share a cache. To empty one, remove its volume; runners that use it get a new one.
+
+**A runner image per repo.** Packages that jobs install with `apt-get` every time can be built into an
+image on top of this one, set as `image` for that repo:
+
+```dockerfile
+FROM ghcr.io/datalab-rotterdam/selfhosted-runner:1
+RUN sudo apt-get update && sudo apt-get install -y --no-install-recommends libpam0g-dev etcd-server \
+    && sudo rm -rf /var/lib/apt/lists/*
+```
+
+It keeps this image's runner protocol label, so the coordinator accepts it, and it is pulled and updated
+like the default image (`docker login` first if the registry is private, or build it on the Docker host
+and use the local tag).
+
+## Disk space
+
+The mirror and the caches only grow, so every `DISK_CHECK_INTERVAL` the coordinator checks the free space
+on the disk that holds Docker's data (`docker info`'s `DockerRootDir`). It always removes runner, dind and
+mirror images that an update replaced, and cache volumes no longer in use (a dropped cache, or an entry
+without `cache: true`). When free space falls below `DISK_MIN_FREE` (default `10%` of the disk, or a size
+such as `50g`) it frees more, cheapest loss first, until there is enough:
+
+1. unused runner images (untagged ones carrying the runner protocol label),
+2. the Docker Hub mirror, emptied and started again,
+3. the biggest cache volume: new runners get an empty one, and the old one is removed once the runners
+   using it are gone (at most one cache every 10 minutes, as that takes a while).
+
+Below half of `DISK_MIN_FREE` no runner is started until space is freed, so jobs wait in the queue
+instead of failing on a full disk. Everything else on the host (your own images, other containers, build
+cache) is left alone: if they fill the disk, the log says so. `--down` keeps the mirror's and the caches'
+volumes for the next start.
 
 ## KVM
 

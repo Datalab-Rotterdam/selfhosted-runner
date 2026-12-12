@@ -56,6 +56,8 @@ fi
 # docker: dind gives the runner a workspace volume shared with its daemon (so `docker run -v
 # $GITHUB_WORKSPACE:...` resolves) and client certs that appear once the daemon has started.
 sudo chown runner:runner _work
+# `cache: true`: the entry's cache volume, kept across jobs (often first mounted by the root-run daemon)
+[[ -d /cache ]] && sudo chown runner:runner /cache
 # `devices: [/dev/kvm]`: the node keeps the host's group, which the runner user is not in. This changes
 # only the container's own copy of the node.
 [[ -c /dev/kvm ]] && sudo chmod 0666 /dev/kvm

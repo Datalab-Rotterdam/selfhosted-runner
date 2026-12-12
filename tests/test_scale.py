@@ -59,6 +59,7 @@ class ScaleTest(unittest.TestCase):
             mock.patch.object(c, "log", lambda msg: None),
             mock.patch.object(c, "SCALE_DOWN_DELAY", 0),  # the delay has its own tests (test_churn.py)
             mock.patch.dict(c.idle_since, clear=True),
+            mock.patch.object(c.disk, "check", lambda entries, mirror: None),
         ]
         for p in patches:
             p.start()

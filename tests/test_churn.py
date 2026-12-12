@@ -29,6 +29,7 @@ class ChurnTest(unittest.TestCase):
             mock.patch.object(c, "noted", set()),
             mock.patch.object(c, "registered", set()),
             mock.patch.object(c, "started_at", {}),
+            mock.patch.object(c.disk, "check", lambda entries, mirror: None),
         ]
         for p in patches:
             p.start()
