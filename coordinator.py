@@ -11,6 +11,7 @@ failures block the repo instead of retrying forever.
 Docker runners pull Docker Hub images through one shared pull-through mirror, `cache: true` entries keep
 tool and package caches in a volume across jobs, and the disk check keeps both from filling Docker's disk.
 """
+import fcntl
 import hashlib
 import io
 import ipaddress
@@ -30,6 +31,8 @@ from pathlib import Path
 import yaml
 
 CONFIG = Path(os.environ.get("RUNNERS_CONFIG", "/config/runners.yaml"))
+DRAIN_REQUEST = CONFIG.with_name(".runner-drain")
+RECONCILE_LOCK = Path("/tmp/selfhosted-runner-reconcile.lock")
 INTERVAL = int(os.environ.get("POLL_INTERVAL", "5"))
 SCALE_INTERVAL = int(os.environ.get("SCALE_INTERVAL", "15"))  # GitHub API polling
 # an autoscaled runner is removed only after it stayed surplus and idle this long: every removal can race
@@ -725,6 +728,8 @@ def remove(name, group=None):
 
 
 def start(name, spec, group, pool=""):
+    if DRAIN_REQUEST.is_file():  # a drain can arrive while reconcile is starting a batch
+        return False
     if disk.critical:  # logged by the disk check
         return False
     log(f"starting {name}")
@@ -774,6 +779,9 @@ def start(name, spec, group, pool=""):
                         f"need {PROTOCOL}): use the same release for both images, or `make build` for a local one")
             return False
         docker("cp", "-", f"{name}:/home/runner/", data=token_tar(token))
+        if DRAIN_REQUEST.is_file():
+            remove(name)
+            return False
         docker("start", name)
         res = None
     except subprocess.CalledProcessError as e:
@@ -835,9 +843,9 @@ def job_queue(pool, enough):
     Each run costs an API call to list its jobs, so counting a long queue in full would spend the rate
     limit on jobs the pool has no room for anyway. A job names its runner as soon as GitHub assigns it,
     while the runner list marks that runner busy only some seconds later: `assigned` is what keeps
-    scale-down off a runner that just got a job. A scan cut short has not seen every assignment."""
+    scale-down off a runner that just got a job. Pass None for a drain, which checks every assignment."""
     group, n, assigned = pool["group"], 0, set()
-    if enough <= 0:
+    if enough is not None and enough <= 0:
         return 0, assigned, False
     for repo in pool["watch"]:
         for status in ("queued", "in_progress"):
@@ -849,7 +857,7 @@ def job_queue(pool, enough):
                         assigned.add(job["runner_name"])
                     elif job["status"] == "queued" and "self-hosted" in job["labels"]:
                         n += 1
-                        if n >= enough:
+                        if enough is not None and n >= enough:
                             return n, assigned, False
     return n, assigned, True
 
@@ -1041,6 +1049,100 @@ def reconcile(fixed, pools):
             scale_pool(slug, pool, alive[slug])
 
 
+def runner_group(name, info, fixed, pools):
+    pool = pools.get(info["pool"])
+    return pool["group"] if pool else fixed.get(name, (None, None))[1]
+
+
+def drain_group(group, pool, names, idle):
+    try:
+        runners = {r["name"]: r for r in group.runners()}
+    except Exception as e:
+        for name in names:
+            idle.pop(name, None)
+        log(f"{group.url}: cannot check runners for drain (will retry): {e}")
+        return
+
+    now = time.time()
+    candidates = []
+    for name in names:
+        runner = runners.get(name)
+        if runner is None and now - started_at.setdefault(name, now) < REGISTER_TIMEOUT:
+            continue  # give a container that is still registering time to appear on GitHub
+        if runner and runner["busy"]:
+            idle.pop(name, None)
+        elif now - idle.setdefault(name, now) >= SCALE_INTERVAL:
+            candidates.append(name)  # GitHub's busy flag can lag a new assignment
+    if not candidates:
+        return
+
+    assigned = set()
+    if pool:
+        try:
+            _, assigned, _ = job_queue(pool, None)
+        except Exception as e:
+            log(f"{group.url}: cannot check job assignments for drain (will retry): {e}")
+            return
+
+    for name in candidates:
+        if not DRAIN_REQUEST.is_file():
+            return
+        if name in assigned:
+            idle.pop(name, None)
+        elif name in runners:
+            retire(name, group, runners[name]["id"], "draining")
+        elif not running_job(name):
+            remove(name)
+
+
+def drain(fixed, pools, idle):
+    """Retire the existing runners while normal reconciliation and scaling are paused."""
+    have = existing()
+    for owner in sidecars().keys() - have.keys():
+        drop_sidecar(owner)
+    for name in idle.keys() - have.keys():
+        idle.pop(name)
+
+    candidates = {}
+    for name, info in have.items():
+        if not DRAIN_REQUEST.is_file():
+            return
+        group = runner_group(name, info, fixed, pools)
+        if info["state"] in ("created", "exited", "dead"):
+            remove(name, group)
+        elif group is None:
+            if name not in noted:
+                noted.add(name)
+                log(f"{name}: cannot drain without its runners.yaml entry")
+        elif info["state"] == "running" and not running_job(name):
+            _, names = candidates.setdefault(group, (pools.get(info["pool"]), []))
+            names.append(name)
+        else:
+            idle.pop(name, None)
+
+    for group, (pool, names) in candidates.items():
+        drain_group(group, pool, names, idle)
+
+
+def wait_for_drain():
+    """Wait for the requested drain from a second process inside the coordinator container."""
+    previous = None
+    while True:
+        with RECONCILE_LOCK.open("a") as lock:
+            # An in-flight reconcile may still create a runner. Check only after that pass has finished.
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not DRAIN_REQUEST.is_file():
+                sys.exit(f"Drain is inactive. Create {DRAIN_REQUEST.name} next to {CONFIG.name} to request it.")
+            remaining = len(existing()), len(sidecars())
+            if remaining == (0, 0) and DRAIN_REQUEST.is_file():
+                log("Drain complete. This coordinator has no runner containers or sidecars left.")
+                return
+        if remaining != previous:
+            log(f"Draining: {remaining[0]} runner container(s) and {remaining[1]} sidecar(s) remaining")
+            previous = remaining
+        time.sleep(INTERVAL)
+
+
 def down():
     try:
         fixed, pools = parse(yaml.safe_load(CONFIG.read_bytes()))
@@ -1048,9 +1150,7 @@ def down():
         log(f"cannot read {CONFIG}, removing runners without deregistering: {e}")
         fixed, pools = {}, {}
     for name, info in existing().items():
-        pool = pools.get(info["pool"])
-        group = pool["group"] if pool else fixed.get(name, (None, None))[1]
-        remove(name, group)
+        remove(name, runner_group(name, info, fixed, pools))
     nets = docker("network", "ls", "--filter", f"label={SIDECAR_LABEL}", "--filter",
                   f"label={COORD_LABEL}={COORD_ID}", "--format", '{{.Label "%s"}}' % SIDECAR_LABEL)
     for owner in set(sidecars()) | set(nets.stdout.split()):
@@ -1070,11 +1170,14 @@ def main():
         return
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # leave runners running
     fixed, pools, last, loaded = {}, {}, None, False
+    drain_idle = {}
     coord_checked = 0.0
     while True:
         raw = None
+        ready = False
         try:
-            if PULL_INTERVAL > 0 and time.time() - coord_checked >= PULL_INTERVAL:
+            if (not DRAIN_REQUEST.is_file() and PULL_INTERVAL > 0
+                    and time.time() - coord_checked >= PULL_INTERVAL):
                 coord_checked = time.time()
                 check_coordinator_image()
             raw = CONFIG.read_bytes()
@@ -1082,11 +1185,22 @@ def main():
                 log(f"loading {CONFIG}")
                 fixed, pools = parse(yaml.safe_load(raw))
                 last, loaded = raw, True
-            if loaded:  # a config that never loaded must not read as "no runners wanted"
-                reconcile(fixed, pools)
         except Exception as e:  # keep last good config on bad edits
             log(f"error: {e}")
             last = None if raw is None else raw
+        else:
+            ready = loaded  # a config that never loaded must not read as "no runners wanted"
+        try:
+            with RECONCILE_LOCK.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if DRAIN_REQUEST.is_file():
+                    drain(fixed, pools, drain_idle)
+                else:
+                    drain_idle.clear()
+                    if ready:
+                        reconcile(fixed, pools)
+        except Exception as e:
+            log(f"error: {e}")
         time.sleep(INTERVAL)
 
 

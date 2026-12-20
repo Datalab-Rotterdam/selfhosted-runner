@@ -1,3 +1,4 @@
 .env
+.runner-drain
 runners.yaml
 __pycache__/
