@@ -67,6 +67,32 @@ runs-on: self-hosted
 within seconds: changed runners are recreated and removed ones deregister, idle ones at once and busy ones
 once their job is done.
 
+### Drain for maintenance
+
+Run `make drain` with the coordinator running. It pauses new runner starts and waits while the
+coordinator retires idle runners and lets busy runners finish their current job. When it prints
+`Drain complete`, that coordinator's runner containers and Docker sidecars are gone. If the host runs
+several coordinators, drain each before shutting down. Subsequent jobs in the same workflow can stay
+queued if they need this host.
+
+GitHub can still assign a job before a runner is deregistered. The coordinator checks the runner's
+busy status and logs, and checks assigned jobs for autoscaled pools. Keep the entries in `runners.yaml`
+so it can use their PATs to deregister the runners.
+
+The `.runner-drain` file beside `runners.yaml` keeps the coordinator drained across restarts. If you
+interrupt the wait, run `make drain` again to continue waiting. Run `make resume` to remove the marker and
+restore scheduling. If the coordinator is stopped, scheduling resumes when you start it again.
+
+For a Compose deployment without the Makefile, run these from the directory containing `runners.yaml`
+with a coordinator image that includes drain support.
+
+```sh
+touch .runner-drain
+docker compose exec -T coordinator python3 -u -c 'from coordinator import wait_for_drain; wait_for_drain()'
+```
+
+To resume, run `rm -f .runner-drain`.
+
 **Stop everything:**
 ```sh
 docker compose stop coordinator && docker compose run --rm coordinator --down && docker compose down
