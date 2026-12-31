@@ -327,7 +327,7 @@ cp .env.example .env
 make up        # build + start      make logs      make down   # remove runners + coordinator
 ```
 
-Build args: `RUNNER_VERSION` (default 2.338.0), `RUNNER_SHA256_X64`, `RUNNER_SHA256_ARM64` (arm64 checksum
+Build args: `RUNNER_VERSION` (default 2.339.1), `RUNNER_SHA256_X64`, `RUNNER_SHA256_ARM64` (arm64 checksum
 not verified if unset). Images are published by [publish.yml](.github/workflows/publish.yml) on every push to `main`.
 
 ## Releases and versioning
